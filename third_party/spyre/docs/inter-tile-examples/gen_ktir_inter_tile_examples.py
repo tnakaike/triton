@@ -249,7 +249,7 @@ def participation(rec, grid):
 
 def emit_guarded(A, guard, movement, why):
     """Emit `movement` under the participation guard, or bare when every core takes
-    part. Shared by both spellings, which guard the same cores."""
+    part. Used by `if-store` only; `dist-store` states no participation."""
     if not guard:
         movement(2)
         return
@@ -266,6 +266,128 @@ def emit_guarded(A, guard, movement, why):
     A("  scf.if %part {")
     movement(4)
     A("  }")
+
+
+LX_BYTES = 2097152   # `#LX` in deeptools' sys-arch-spec spyre_dd2_basic.mlir
+STICK_BYTES = 128
+
+
+def lx_plan(row, rec, sdsc, grid=32):
+    """Where each view starts in LX, from the record's own `lxStartAddress_`.
+
+    `labeledDs_[0]` is the source side and `labeledDs_[1]` the destination side.
+    Both record a byte address per key: on the source, one per piece, keyed by its
+    one owner; on the destination, one per piece, keyed by the piece's LOWEST
+    owner only. The other owners of a replicated piece are not recorded, so every
+    owner of a destination piece is given the piece's recorded address.
+
+    With that, some records place a core's destination over its own source. Those
+    are moved: the destination side keeps its relative layout, but starts at the
+    first stick boundary above every source on every core, so no core's source and
+    destination overlap. `shifted` says when that happened.
+
+    Returns addresses in ELEMENTS, which is what a constant `construct_memory_view`
+    start counts in dataflow-scheduler (LogicalMemoryViewBuilder.cpp), and the
+    byte end of the highest region, which is the `reserved` a device spec must
+    give LX so that the scheduler allocates above it.
+    """
+    cid = row["curated_id"]
+    x = next(iter(next(iter(sdsc.values()))["datadscs_"][0].values()))
+    s, t = x["labeledDs_"]
+    wl = rec["word_length"]
+    sa = {int(k): v for k, v in s["lxStartAddress_"].items()}
+    ta = {int(k): v for k, v in t["lxStartAddress_"].items()}
+    ss, ts = int(s["lxSize_"]), int(t["lxSize_"])
+    sps, dps = rec["source_pieces"], rec["destination_pieces"]
+    assert sorted(sa) == sorted(p["owners"][0] for p in sps), (cid, "source keys")
+    assert sorted(ta) == sorted(min(p["owners"]) for p in dps), (cid, "dest keys")
+    vol = lambda p: functools.reduce(operator.mul, p["size"].values(), 1)
+    assert all(vol(p) * wl == ss for p in sps), (cid, "source lxSize_")
+    assert all(vol(p) * wl == ts for p in dps), (cid, "destination lxSize_")
+
+    def overlapping(dst):
+        out = []
+        for c in range(grid):
+            if c not in sa:
+                continue
+            for p in dps:
+                d = dst[min(p["owners"])]
+                if c in p["owners"] and sa[c] < d + ts and d < sa[c] + ss:
+                    out.append(c)
+        return out
+
+    dst = dict(ta)
+    shifted = bool(overlapping(dst))
+    if shifted:
+        top = max(v + ss for v in sa.values())
+        base = -(-top // STICK_BYTES) * STICK_BYTES
+        lo = min(dst.values())
+        dst = {k: v - lo + base for k, v in dst.items()}
+        assert not overlapping(dst), cid
+    end = max([v + ss for v in sa.values()] + [v + ts for v in dst.values()])
+    assert end <= LX_BYTES, (cid, end)
+    assert all(v % wl == 0 for v in list(sa.values()) + list(dst.values())), cid
+    return {
+        "src": {c: v // wl for c, v in sa.items()},
+        "dst": {c: v // wl for c, v in dst.items()},
+        "shifted": shifted,
+        "end_bytes": end,
+    }
+
+
+def lx_comment(A, plan):
+    """The header lines that say where the views sit in LX."""
+    A("//")
+    A("// LX start addresses are constants in ELEMENTS, from the record's")
+    A("// lxStartAddress_ (bytes) divided by the element size.")
+    if plan["shifted"]:
+        A("// The record puts some core's destination over its own source, so the")
+        A("// destination side is moved above every source, keeping its own layout.")
+    A(f"// The highest region ends at byte {plan['end_bytes']}: a device spec must give LX")
+    A(f"// `reserved = {plan['end_bytes']}` (or more) so the scheduler allocates above it.")
+
+
+def check_unguarded(rec, keys, extents, dps, dlo, union, agg, deriv, rep, cores, grid):
+    """Re-check, per core, that `dist-store` needs no guard.
+
+    Every core of the grid runs the load and the store. For each one, evaluate the
+    index arithmetic the file emits and require that
+
+    - the load's block lies inside the composed source and the store's inside the
+      composed destination (a block outside its composed view is rejected);
+    - the store's block lies inside exactly one destination slot;
+    - that slot's holder is the storing core exactly when the core is an owner, so
+      an owner lands in its own slot and every other core addresses a slot another
+      core holds, which the store rule makes a no-op.
+    """
+    rank = len(keys)
+    piece = [dps[0]["size"][k] for k in keys]
+    slots = []
+    for p in dps:
+        for r, o in enumerate(sorted(p["owners"])):
+            lo = [p["start"][k] - dlo[i] for i, k in enumerate(keys)]
+            lo[0] += r * union[0]
+            slots.append((lo, [lo[i] + piece[i] for i in range(rank)], o))
+    owners = set(cores)
+
+    def inside(lo, hi, size):
+        return all(0 <= lo[i] and hi[i] <= size[i] for i in range(rank))
+
+    for t in range(grid):
+        field = {k: (v[1] if v[0] == "const" else ((t // v[1]) % v[2]) * v[3])
+                 for k, v in deriv.items()}
+        load = [field[k] for k in keys]
+        store = [0 if deriv[k][0] == "const" else field[k] for k in keys]
+        if rep:
+            store[0] += ((t // rep[0]) % rep[1]) * union[0]
+        hi_l = [load[i] + piece[i] for i in range(rank)]
+        hi_s = [store[i] + piece[i] for i in range(rank)]
+        assert inside(load, hi_l, extents), (rec["relayout"], t, "load", load)
+        assert inside(store, hi_s, agg), (rec["relayout"], t, "store", store)
+        hit = [o for lo, hi, o in slots
+               if all(lo[i] <= store[i] and hi_s[i] <= hi[i] for i in range(rank))]
+        assert len(hit) == 1, (rec["relayout"], t, store, hit)
+        assert (hit[0] == t) == (t in owners), (rec["relayout"], t, hit[0])
 
 
 def emit_dist(row, rec):
@@ -289,17 +411,20 @@ def emit_dist(row, rec):
     -- the piece from the same fields of the tile id `if-store` uses, and the
     replica from one more.
 
-    **Participation is stated, by the same `scf.if` `if-store` uses.** The function
-    is SPMD, so a store outside a guard runs on every core, and a core that owns no
-    slot would compute an index into another core's slot: a remote write. The
-    guard keeps it from doing so. Checked over all 35 and every core: the cores
-    whose store lands in their own slot are exactly the owner set, which is the
-    set the guard admits.
+    **Participation is not stated: there is no guard.** A store through a
+    distributed view is performed only by the holder of the view it lands in (the
+    store rule of #245, §4). Every core runs the store under SPMD; a core that owns
+    no slot addresses a slot another core holds, so it stores nothing, and the load
+    whose only use is that store moves nothing. `check_unguarded` re-checks this per
+    record and per core: every core's load and store lie inside their composed
+    views, every store lands inside exactly one slot, and that slot's holder is the
+    storing core exactly when the core is an owner.
     """
     keys = list(rec["source_extents"])
     rank = len(keys)
     elem = ELEM[rec["word_length"]]
     extents = [rec["source_extents"][k] for k in keys]
+    plan = rec["lx"]
 
     named, order = {}, []
 
@@ -365,15 +490,13 @@ def emit_dist(row, rec):
             c(v[1]); c(v[2]); c(v[3])
     if rep:
         c(rep[0]); c(rep[1]); c(union[0])
-    guard = participation(rec, 32)
-    for g in guard or []:
-        c(g[1])
+    check_unguarded(rec, keys, extents, dps, dlo, union, agg, deriv, rep, cores, 32)
 
-    def view_lines(tag, entries, offset):
+    def view_lines(tag, entries, addr):
         out = []
         for i, (p, owner, boxnm, size) in enumerate(entries):
             sp = f"#ktdp.memory_space<ct_local, ct_id = {owner}>"
-            out.append(f"  %{tag}{i} = ktdp.construct_memory_view {offset}, "
+            out.append(f"  %{tag}{i} = ktdp.construct_memory_view {c(addr(p, owner))}, "
                        f"sizes: [{', '.join(map(str, size))}], "
                        f"strides: [{', '.join(map(str, row_major(size)))}]")
             out.append(f"      {{coordinate_set = {boxnm}, memory_space = {sp}}}")
@@ -417,11 +540,14 @@ def emit_dist(row, rec):
     if rep:
         A(f"//     replica = (tid // {rep[0]}) % {rep[1]}, "
           f"at {union[0]} per slot on dimension 0")
-    if guard:
-        A(f"// {len(cores)} of the 32 cores own a slot, and an scf.if on the tile id keeps the")
-        A("// others from storing. See README.md for the mapping and the provenance.")
+    if len(cores) < 32:
+        A(f"// {len(cores)} of the 32 cores own a slot. There is no guard: a store through a")
+        A("// distributed view is performed only by the holder of the view it lands in, so")
+        A("// the others, which address a slot another core holds, store nothing. See")
+        A("// README.md for the mapping and the provenance.")
     else:
         A("// Every core owns a slot. See README.md for the mapping and the provenance.")
+    lx_comment(A, plan)
     A("")
     for name, text in order:
         A(f"{name} = {text}")
@@ -429,15 +555,14 @@ def emit_dist(row, rec):
 
     fn = ident(f"{row['curated_id']}_{rec['phase']}_{rec['consumer_family']}"
                f"_input{rec['consumer_input_lds']}")
-    A(f"func.func @{fn}(%src: index, %dst: index) {{")
-    for v in sorted(consts):
-        A(f"  %c{v} = arith.constant {v} : index")
-    if guard or rep or any(v[0] == "arith" for v in deriv.values()):
+    A(f"func.func @{fn}() {{")
+    consts_at = len(L)
+    if rep or any(v[0] == "arith" for v in deriv.values()):
         A("  %tid = ktdp.get_compute_tile_id : index")
     A("")
     A("  // The source distribution: one view per partition, differing ONLY in")
     A("  // coordinate_set and ct_id.")
-    L.extend(view_lines("s", src, "%src"))
+    L.extend(view_lines("s", src, lambda p, o: plan["src"][o]))
     A("")
     L.extend(compose_lines("s", src, "from", src_ty))
     A("")
@@ -446,7 +571,7 @@ def emit_dist(row, rec):
     A("  // view: the slots of one piece stack on dimension 0, so their coordinate")
     A("  // sets are disjoint and no coordinate has two writers. Coordinates are the")
     A("  // composed view's own, starting at 0.")
-    L.extend(view_lines("d", dst, "%dst"))
+    L.extend(view_lines("d", dst, lambda p, o: plan["dst"][min(p["owners"])]))
     A("")
     L.extend(compose_lines("d", dst, "to", agg_ty))
     A("")
@@ -503,13 +628,18 @@ def emit_dist(row, rec):
     A("  // The movement: one load of a coordinate REGION -- which source partitions")
     A("  // that touches is the composed view's to resolve, and a region may span")
     A("  // several -- and one store into this core's own slot of the destination.")
-    emit_guarded(A, guard, movement, [
-        "Not every core owns a slot. The function is SPMD, so without the guard a",
-        "core that owns none would store into another core's slot: a remote write.",
-        "The load is guarded with the store, since it IS the transfer."])
+    if len(cores) < 32:
+        A("  // No guard: a store through a distributed view is performed only by the")
+        A("  // holder of the view it lands in. A core that owns no slot addresses one")
+        A("  // another core holds, so its store does nothing and its load moves nothing.")
+    movement(2)
     A("")
     A("  return")
     A("}")
+    # The constants, now that every one the body names (the LX starts among
+    # them) is known.
+    L[consts_at:consts_at] = [f"  %c{v} = arith.constant {v} : index"
+                              for v in sorted(consts)]
     return "\n".join(L) + "\n"
 
 
@@ -570,6 +700,10 @@ def emit_if(row, rec, grid=32):
     cores = sorted({o for dp in dps for o in dp["owners"]})
     deriv = dest_derivation(rec, keys, cores)
     guard = participation(rec, grid)
+    plan = rec["lx"]
+    # Where this core lands: its piece's destination address. One constant where
+    # every owner lands at the same address, else chosen by the tile id.
+    land_at = {o: plan["dst"][min(dp["owners"])] for dp in dps for o in dp["owners"]}
 
     consts = {0}
     def c(v):
@@ -605,6 +739,7 @@ def emit_if(row, rec, grid=32):
         A(f"//     {k} = {v[1]}" if v[0] == "const"
           else f"//     {k} = ((tid // {v[1]}) % {v[2]}) * {v[3]}")
     A("// The counterpart spelling is ../dist-store/, which composes both sides.")
+    lx_comment(A, plan)
     A("")
     for name, text in order:
         A(f"{name} = {text}")
@@ -612,16 +747,35 @@ def emit_if(row, rec, grid=32):
 
     fn = ident(f"{row['curated_id']}_{rec['phase']}_{rec['consumer_family']}"
                f"_input{rec['consumer_input_lds']}")
-    A(f"func.func @{fn}(%src: index, %dst: index) {{")
-    for v in sorted(consts):
-        A(f"  %c{v} = arith.constant {v} : index")
+    A(f"func.func @{fn}() {{")
+    consts_at = len(L)
     A("  %tid = ktdp.get_compute_tile_id : index")
     A("")
+    land_vals = sorted(set(land_at.values()))
+    if len(land_vals) == 1:
+        land = c(land_vals[0])
+    else:
+        # The record lands different owners at different addresses. The default
+        # is the most common one; a core that lands nothing never uses it.
+        common = max(land_vals, key=lambda v: sum(1 for x in land_at.values() if x == v))
+        A("  // Where this core lands in its scratchpad: the record places owners at")
+        A("  // different addresses, so the tile id selects it.")
+        A("  %land_at = scf.index_switch %tid -> index")
+        for o in sorted(land_at):
+            if land_at[o] != common:
+                A(f"  case {o} {{")
+                A(f"    scf.yield {c(land_at[o])} : index")
+                A("  }")
+        A("  default {")
+        A(f"    scf.yield {c(common)} : index")
+        A("  }")
+        A("")
+        land = "%land_at"
     A("  // The source distribution: one view per partition, differing ONLY in")
     A("  // coordinate_set and ct_id. Identical to the dist-store form.")
     for i, (pp, owner, boxnm, size) in enumerate(src):
         sp = f"#ktdp.memory_space<ct_local, ct_id = {owner}>"
-        A(f"  %s{i} = ktdp.construct_memory_view %src, "
+        A(f"  %s{i} = ktdp.construct_memory_view {c(plan['src'][owner])}, "
           f"sizes: [{', '.join(map(str, size))}], "
           f"strides: [{', '.join(map(str, row_major(size)))}]")
         A(f"      {{coordinate_set = {boxnm}, memory_space = {sp}}}")
@@ -635,9 +789,9 @@ def emit_if(row, rec, grid=32):
     A("")
     A("  // The landing: the piece, in THIS core's scratchpad. No ct_id, because a")
     A("  // core writes only its own; and the coordinate_set is a range over the")
-    A("  // piece rather than a box in the tensor, because the view is local. Both")
-    A("  // make it identical on every core, so it is hoisted with its access tile.")
-    A(f"  %land = ktdp.construct_memory_view %dst, "
+    A("  // piece rather than a box in the tensor, because the view is local. It is")
+    A("  // hoisted with its access tile above any guard.")
+    A(f"  %land = ktdp.construct_memory_view {land}, "
       f"sizes: [{', '.join(map(str, piece))}], "
       f"strides: [{', '.join(map(str, row_major(piece)))}]")
     A(f"      {{coordinate_set = {blk}, memory_space = #ktdp.memory_space<ct_local>}}")
@@ -672,6 +826,8 @@ def emit_if(row, rec, grid=32):
     A("")
     A("  return")
     A("}")
+    L[consts_at:consts_at] = [f"  %c{v} = arith.constant {v} : index"
+                              for v in sorted(consts)]
     return "\n".join(L) + "\n"
 
 
@@ -722,6 +878,17 @@ def _dim_hist(records):
     return [(label.get(k, f"{k} dimensions"), c[k]) for k in sorted(c)]
 
 
+def _switched(records):
+    """The records whose owners land at different LX addresses."""
+    out = []
+    for row, rec in records:
+        dps = rec["destination_pieces"]
+        vals = {rec["lx"]["dst"][min(p["owners"])] for p in dps}
+        if len(vals) > 1:
+            out.append(row["curated_id"])
+    return out
+
+
 def _guarded(records):
     out = []
     for cid, _deriv, guard, n, _m in _geom(records):
@@ -770,20 +937,25 @@ def readme(records, form):
         A("*(piece, owner)* pair; `if-store` leaves it out of the destination side entirely,")
         A("because a landing in this core\'s own scratchpad says nothing about the others.")
         A("")
-        A("**Both forms derive a core\'s box from the tile id**, by the same arithmetic,")
-        A("and **both state participation the same way**: an `scf.if` on the tile id, in")
-        A("the %d of the 35 where not every core receives. The functions are SPMD, so a" % len(_guarded(records)))
-        A("store outside a guard runs on every core; without the guard, a core that receives")
-        A("nothing would store into another core\'s slot in `dist-store`, and into a buffer")
-        A("nobody reads in `if-store`. What is left of the contrast is one line:")
+        A("**Both forms derive a core\'s box from the tile id**, by the same arithmetic.")
+        A("They differ in how participation is stated, in the %d of the 35 where not every" % len(_guarded(records)))
+        A("core receives. `dist-store` has **no guard**: a store through a distributed view")
+        A("is performed only by the holder of the view it lands in (the store rule of the")
+        A("design in PR #245, §4), so a core that receives nothing addresses a slot another")
+        A("core holds, stores nothing, and its load moves nothing. `if-store` keeps an")
+        A("`scf.if` on the tile id, because its landing is a local view that names no")
+        A("holder: without the guard, a core that receives nothing would store into a buffer")
+        A("nobody reads. So the contrast is two lines:")
         A("")
         A("| | `dist-store` | `if-store` |")
         A("|---|---|---|")
         A("| the store\'s destination | the composed view, at this core\'s own slot: the piece\'s position in the box the pieces tile, plus its replica on dimension 0 | a local view, at zero. Which global coordinates it holds is not in the IR |")
+        A("| participation | not stated: follows from the slot\'s holder | an `scf.if` on the tile id |")
         A("")
-        A("Checked over all 35 and every core: the cores the guard admits are exactly the")
-        A("cores that own a destination slot, and each of them stores into its own slot and")
-        A("no other.")
+        A("Checked over all 35 and every core: in `dist-store`, every core\'s load and store")
+        A("lie inside their composed views, and a core\'s store lands in a slot it holds")
+        A("exactly when it owns one; in `if-store`, the cores the guard admits are exactly")
+        A("the cores that own a destination slot.")
         A("")
         A("They are **examples, not tests**. Nothing lowers")
         A("`ktdp.construct_distributed_memory_view` in tree yet and dbo-opt\'s legality check")
@@ -846,15 +1018,22 @@ def readme(records, form):
         A("A load and a store therefore name a box rather than the whole: the box is this")
         A("core\'s piece, and its position is where each spelling differs.")
         A("")
-        A("Three conventions the source record does not dictate:")
+        A("Three conventions, where the source record leaves a choice or the KTIR needs one:")
         A("")
-        A("**One `%src` and one `%dst`.** The design requires the views on a side to differ")
-        A("*only* in `coordinate_set` and `ct_id`, which means one address, at the same place")
-        A("in each core\'s scratchpad, and these files pass it as an `index` argument. The")
-        A("SDSC does record the real per-core LX address, `lxStartAddress_`, and on 57 of")
-        A("the 70 sides it is one address on every core. On the other 13 it is not -- C002\'s")
-        A("source puts core 0 at 512 and the other 31 at 768 -- so for those the single")
-        A("argument stands for a placement the record does not have.")
+        A("**LX addresses are the record\'s, as constants in elements.** Each view starts at")
+        A("the `lxStartAddress_` its SDSC records for that core, divided by the element size,")
+        A("because dataflow-scheduler counts a constant `construct_memory_view` start in")
+        A("elements (`LogicalMemoryViewBuilder.cpp`); the functions take no arguments, so a")
+        A("file can be run as it is. On 57 of the 70 sides the record has one address on")
+        A("every core; on the other 13 it does not -- C002\'s source puts core 0 at 512 and")
+        A("the other 31 at 768 -- and those views start at different addresses. The")
+        A("destination side records one address per piece, for its lowest owner only, so")
+        A("every owner of a piece is given that address. With that, %d records put some" % sum(1 for _r, rec in records if rec["lx"]["shifted"]))
+        A("core\'s destination over its own source; in those the destination side keeps its")
+        A("layout but is moved to the first stick above every source, and the file says so.")
+        A("Each file states the byte where its highest region ends: a device spec must give")
+        A("LX at least that much `reserved`, since `spyre_dd2_basic.mlir` reserves none and")
+        A("the scheduler otherwise allocates LX from 0.")
         A("")
         A("**`access_tile_set` is a range over the block shape**, not the box in global")
         A("coordinates. `buildAccessTile`")
@@ -932,14 +1111,17 @@ def readme(records, form):
         A("| the source distribution | one `ktdp.construct_memory_view` per source piece, composed by `ktdp.construct_distributed_memory_view` |")
         A("| the destination distribution | the same, one view per destination *(piece, owner)* pair, composed the same way |")
         A("| the movement | `ktdp.get_compute_tile_id` and the index arithmetic for this core\'s box, then one `ktdp.construct_access_tile` + `ktdp.load` on the source and one tile + `ktdp.store` into this core\'s slot of the destination |")
-        A("| participation | an `scf.if` on the tile id around the load and the store, in the %d files where not every core owns a slot |" % len(_guarded(records)))
+        A("| participation | not stated: no `scf.if`, also in the %d files where not every core owns a slot |" % len(_guarded(records)))
         A("")
-        A("**Participation is an `scf.if`, as in `if-store`.** The function is SPMD, so a")
-        A("store outside a guard runs on every core. A core that owns no slot would compute")
-        A("an index into another core\'s slot and store there: a remote write. The guard")
-        A("keeps it from doing so, and the load goes inside with the store, since the load")
-        A("is the transfer. Checked over all 35 and every core: the cores the guard admits")
-        A("are exactly the slot owners, and each stores into its own slot only.")
+        A("**There is no guard.** A store through a distributed view is performed only by")
+        A("the holder of the view it lands in (the store rule of the design in PR #245, §4).")
+        A("The function is SPMD, so every core runs the load and the store. A core that owns")
+        A("no slot addresses a slot another core holds, so its store does nothing, and its")
+        A("load, whose only use is that store, moves nothing. A guard would repeat what the")
+        A("views\' `ct_id`s already say, and it would choose the transport (\"store only if I")
+        A("am the holder\" is pull). Checked over all 35 and every core: every core\'s load")
+        A("and store lie inside their composed views, every store lands inside exactly one")
+        A("slot, and that slot is the storing core\'s own exactly when the core is an owner.")
         A("")
         A("**The composed destination is a global view of disjoint slots.** Every")
         A("*(piece, owner)* pair is a slot of the result and the slots of one piece stack on")
@@ -994,11 +1176,12 @@ def readme(records, form):
     A("")
     A("## Three conventions, and why")
     A("")
-    A("**The landing is identical on every core, so it is hoisted above any guard.** Its")
-    A("`coordinate_set` is a range over the piece rather than a box in the tensor, because")
-    A("the view is *local*: it describes a buffer in this core\'s scratchpad, indexed from")
-    A("zero, and it carries no `ct_id` because a core writes only its own. Global")
-    A("coordinates appear in the load alone, which is where the per-core difference is.")
+    A("**The landing is hoisted above any guard.** Its `coordinate_set` is a range over")
+    A("the piece rather than a box in the tensor, because the view is *local*: it")
+    A("describes a buffer in this core\'s scratchpad, indexed from zero, and it carries no")
+    A("`ct_id` because a core writes only its own. Global coordinates appear in the load")
+    A("alone. Its LX start is one constant, except in %s, where the record lands owners" % ", ".join(cid for cid in _switched(records)))
+    A("at different addresses and an `scf.index_switch` on the tile id selects it.")
     A("")
     A("**A load names a coordinate REGION, not a source tile.** Which source partitions a")
     A("region touches is the composed view\'s to resolve, and a region may span many of")
@@ -1178,6 +1361,7 @@ def main(argv):
         # Everything below is in the physical layout the record's own SDSC states.
         sdsc = json.load(open(pkg / "curated" / row["curated_file"]))
         rec = physicalize(rec, sdsc_layout(sdsc))
+        rec["lx"] = lx_plan(row, rec, sdsc)
 
         name = row["curated_file"][:-5] + ".mlir"
         (dist_dir / name).write_text(emit_dist(row, rec))

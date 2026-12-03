@@ -11,14 +11,17 @@ provenance, the SDSC mapping and the table of 35. **Neither spelling is decided.
 | the source distribution | one `ktdp.construct_memory_view` per source piece, composed by `ktdp.construct_distributed_memory_view` |
 | the destination distribution | the same, one view per destination *(piece, owner)* pair, composed the same way |
 | the movement | `ktdp.get_compute_tile_id` and the index arithmetic for this core's box, then one `ktdp.construct_access_tile` + `ktdp.load` on the source and one tile + `ktdp.store` into this core's slot of the destination |
-| participation | an `scf.if` on the tile id around the load and the store, in the 10 files where not every core owns a slot |
+| participation | not stated: no `scf.if`, also in the 10 files where not every core owns a slot |
 
-**Participation is an `scf.if`, as in `if-store`.** The function is SPMD, so a
-store outside a guard runs on every core. A core that owns no slot would compute
-an index into another core's slot and store there: a remote write. The guard
-keeps it from doing so, and the load goes inside with the store, since the load
-is the transfer. Checked over all 35 and every core: the cores the guard admits
-are exactly the slot owners, and each stores into its own slot only.
+**There is no guard.** A store through a distributed view is performed only by
+the holder of the view it lands in (the store rule of the design in PR #245, §4).
+The function is SPMD, so every core runs the load and the store. A core that owns
+no slot addresses a slot another core holds, so its store does nothing, and its
+load, whose only use is that store, moves nothing. A guard would repeat what the
+views' `ct_id`s already say, and it would choose the transport ("store only if I
+am the holder" is pull). Checked over all 35 and every core: every core's load
+and store lie inside their composed views, every store lands inside exactly one
+slot, and that slot is the storing core's own exactly when the core is an owner.
 
 **The composed destination is a global view of disjoint slots.** Every
 *(piece, owner)* pair is a slot of the result and the slots of one piece stack on

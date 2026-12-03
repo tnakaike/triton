@@ -18,11 +18,12 @@ distributed view and no remote write.
 
 ## Three conventions, and why
 
-**The landing is identical on every core, so it is hoisted above any guard.** Its
-`coordinate_set` is a range over the piece rather than a box in the tensor, because
-the view is *local*: it describes a buffer in this core's scratchpad, indexed from
-zero, and it carries no `ct_id` because a core writes only its own. Global
-coordinates appear in the load alone, which is where the per-core difference is.
+**The landing is hoisted above any guard.** Its `coordinate_set` is a range over
+the piece rather than a box in the tensor, because the view is *local*: it
+describes a buffer in this core's scratchpad, indexed from zero, and it carries no
+`ct_id` because a core writes only its own. Global coordinates appear in the load
+alone. Its LX start is one constant, except in C016, C020, C021, where the record lands owners
+at different addresses and an `scf.index_switch` on the tile id selects it.
 
 **A load names a coordinate REGION, not a source tile.** Which source partitions a
 region touches is the composed view's to resolve, and a region may span many of

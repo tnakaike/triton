@@ -23,20 +23,25 @@ file was prose. `dist-store` puts it in the type system, as one view per
 *(piece, owner)* pair; `if-store` leaves it out of the destination side entirely,
 because a landing in this core's own scratchpad says nothing about the others.
 
-**Both forms derive a core's box from the tile id**, by the same arithmetic,
-and **both state participation the same way**: an `scf.if` on the tile id, in
-the 10 of the 35 where not every core receives. The functions are SPMD, so a
-store outside a guard runs on every core; without the guard, a core that receives
-nothing would store into another core's slot in `dist-store`, and into a buffer
-nobody reads in `if-store`. What is left of the contrast is one line:
+**Both forms derive a core's box from the tile id**, by the same arithmetic.
+They differ in how participation is stated, in the 10 of the 35 where not every
+core receives. `dist-store` has **no guard**: a store through a distributed view
+is performed only by the holder of the view it lands in (the store rule of the
+design in PR #245, §4), so a core that receives nothing addresses a slot another
+core holds, stores nothing, and its load moves nothing. `if-store` keeps an
+`scf.if` on the tile id, because its landing is a local view that names no
+holder: without the guard, a core that receives nothing would store into a buffer
+nobody reads. So the contrast is two lines:
 
 | | `dist-store` | `if-store` |
 |---|---|---|
 | the store's destination | the composed view, at this core's own slot: the piece's position in the box the pieces tile, plus its replica on dimension 0 | a local view, at zero. Which global coordinates it holds is not in the IR |
+| participation | not stated: follows from the slot's holder | an `scf.if` on the tile id |
 
-Checked over all 35 and every core: the cores the guard admits are exactly the
-cores that own a destination slot, and each of them stores into its own slot and
-no other.
+Checked over all 35 and every core: in `dist-store`, every core's load and store
+lie inside their composed views, and a core's store lands in a slot it holds
+exactly when it owns one; in `if-store`, the cores the guard admits are exactly
+the cores that own a destination slot.
 
 They are **examples, not tests**. Nothing lowers
 `ktdp.construct_distributed_memory_view` in tree yet and dbo-opt's legality check
@@ -99,15 +104,22 @@ type, even though the source and destination *extents* are identical in all 35.
 A load and a store therefore name a box rather than the whole: the box is this
 core's piece, and its position is where each spelling differs.
 
-Three conventions the source record does not dictate:
+Three conventions, where the source record leaves a choice or the KTIR needs one:
 
-**One `%src` and one `%dst`.** The design requires the views on a side to differ
-*only* in `coordinate_set` and `ct_id`, which means one address, at the same place
-in each core's scratchpad, and these files pass it as an `index` argument. The
-SDSC does record the real per-core LX address, `lxStartAddress_`, and on 57 of
-the 70 sides it is one address on every core. On the other 13 it is not -- C002's
-source puts core 0 at 512 and the other 31 at 768 -- so for those the single
-argument stands for a placement the record does not have.
+**LX addresses are the record's, as constants in elements.** Each view starts at
+the `lxStartAddress_` its SDSC records for that core, divided by the element size,
+because dataflow-scheduler counts a constant `construct_memory_view` start in
+elements (`LogicalMemoryViewBuilder.cpp`); the functions take no arguments, so a
+file can be run as it is. On 57 of the 70 sides the record has one address on
+every core; on the other 13 it does not -- C002's source puts core 0 at 512 and
+the other 31 at 768 -- and those views start at different addresses. The
+destination side records one address per piece, for its lowest owner only, so
+every owner of a piece is given that address. With that, 12 records put some
+core's destination over its own source; in those the destination side keeps its
+layout but is moved to the first stick above every source, and the file says so.
+Each file states the byte where its highest region ends: a device spec must give
+LX at least that much `reserved`, since `spyre_dd2_basic.mlir` reserves none and
+the scheduler otherwise allocates LX from 0.
 
 **`access_tile_set` is a range over the block shape**, not the box in global
 coordinates. `buildAccessTile`

@@ -17,8 +17,17 @@
 //     mb = 0
 //     out% = 0
 //     replica = (tid // 4) % 8, at 1 per slot on dimension 0
-// 8 of the 32 cores own a slot, and an scf.if on the tile id keeps the
-// others from storing. See README.md for the mapping and the provenance.
+// 8 of the 32 cores own a slot. There is no guard: a store through a
+// distributed view is performed only by the holder of the view it lands in, so
+// the others, which address a slot another core holds, store nothing. See
+// README.md for the mapping and the provenance.
+//
+// LX start addresses are constants in ELEMENTS, from the record's
+// lxStartAddress_ (bytes) divided by the element size.
+// The record puts some core's destination over its own source, so the
+// destination side is moved above every source, keeping its own layout.
+// The highest region ends at byte 640: a device spec must give LX
+// `reserved = 640` (or more) so the scheduler allocates above it.
 
 #src0 = affine_set<(d0, d1, d2, d3, d4, d5, d6) : (d0 >= 0, -d0 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 >= 0, d4 >= 0, -d4 >= 0, d5 >= 0, -d5 >= 0, d6 >= 0, -d6 + 63 >= 0)>
 #src1 = affine_set<(d0, d1, d2, d3, d4, d5, d6) : (d0 >= 0, -d0 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 >= 0, d4 >= 0, -d4 >= 0, d5 - 1 >= 0, -d5 + 1 >= 0, d6 >= 0, -d6 + 63 >= 0)>
@@ -32,19 +41,21 @@
 #dst7 = affine_set<(d0, d1, d2, d3, d4, d5, d6) : (d0 - 7 >= 0, -d0 + 7 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 >= 0, d4 >= 0, -d4 >= 0, d5 >= 0, -d5 + 1 >= 0, d6 >= 0, -d6 + 63 >= 0)>
 #ord0 = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1, d2, d3, d4, d5, d6)>
 
-func.func @c014_decode_mul_input1(%src: index, %dst: index) {
+func.func @c014_decode_mul_input1() {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %c8 = arith.constant 8 : index
+  %c128 = arith.constant 128 : index
+  %c192 = arith.constant 192 : index
   %tid = ktdp.get_compute_tile_id : index
 
   // The source distribution: one view per partition, differing ONLY in
   // coordinate_set and ct_id.
-  %s0 = ktdp.construct_memory_view %src, sizes: [1, 1, 1, 1, 1, 1, 64], strides: [64, 64, 64, 64, 64, 64, 1]
+  %s0 = ktdp.construct_memory_view %c128, sizes: [1, 1, 1, 1, 1, 1, 64], strides: [64, 64, 64, 64, 64, 64, 1]
       {coordinate_set = #src0, memory_space = #ktdp.memory_space<ct_local, ct_id = 0>}
       : memref<1x1x1x1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 0>>
-  %s1 = ktdp.construct_memory_view %src, sizes: [1, 1, 1, 1, 1, 1, 64], strides: [64, 64, 64, 64, 64, 64, 1]
+  %s1 = ktdp.construct_memory_view %c0, sizes: [1, 1, 1, 1, 1, 1, 64], strides: [64, 64, 64, 64, 64, 64, 1]
       {coordinate_set = #src1, memory_space = #ktdp.memory_space<ct_local, ct_id = 16>}
       : memref<1x1x1x1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 16>>
 
@@ -56,28 +67,28 @@ func.func @c014_decode_mul_input1(%src: index, %dst: index) {
   // view: the slots of one piece stack on dimension 0, so their coordinate
   // sets are disjoint and no coordinate has two writers. Coordinates are the
   // composed view's own, starting at 0.
-  %d0 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d0 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst0, memory_space = #ktdp.memory_space<ct_local, ct_id = 0>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 0>>
-  %d1 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d1 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst1, memory_space = #ktdp.memory_space<ct_local, ct_id = 4>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 4>>
-  %d2 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d2 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst2, memory_space = #ktdp.memory_space<ct_local, ct_id = 8>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 8>>
-  %d3 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d3 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst3, memory_space = #ktdp.memory_space<ct_local, ct_id = 12>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 12>>
-  %d4 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d4 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst4, memory_space = #ktdp.memory_space<ct_local, ct_id = 16>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 16>>
-  %d5 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d5 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst5, memory_space = #ktdp.memory_space<ct_local, ct_id = 20>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 20>>
-  %d6 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d6 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst6, memory_space = #ktdp.memory_space<ct_local, ct_id = 24>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 24>>
-  %d7 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
+  %d7 = ktdp.construct_memory_view %c192, sizes: [1, 1, 1, 1, 1, 2, 64], strides: [128, 128, 128, 128, 128, 64, 1]
       {coordinate_set = #dst7, memory_space = #ktdp.memory_space<ct_local, ct_id = 28>}
       : memref<1x1x1x1x1x2x64xf16, #ktdp.memory_space<ct_local, ct_id = 28>>
 
@@ -92,21 +103,17 @@ func.func @c014_decode_mul_input1(%src: index, %dst: index) {
   // The movement: one load of a coordinate REGION -- which source partitions
   // that touches is the composed view's to resolve, and a region may span
   // several -- and one store into this core's own slot of the destination.
-  %r = arith.remsi %tid, %c4 : index
-  %part = arith.cmpi eq, %r, %c0 : index
-  // Not every core owns a slot. The function is SPMD, so without the guard a
-  // core that owns none would store into another core's slot: a remote write.
-  // The load is guarded with the store, since it IS the transfer.
-  scf.if %part {
-    %rt = ktdp.construct_access_tile %from[%c0, %c0, %c0, %c0, %c0, %c0, %c0]
-        {access_tile_order = #ord0, access_tile_set = #dst0}
-        : memref<1x1x1x1x1x2x64xf16> -> !ktdp.access_tile<1x1x1x1x1x2x64xindex>
-    %val = ktdp.load %rt : <1x1x1x1x1x2x64xindex> -> tensor<1x1x1x1x1x2x64xf16>
-    %wt = ktdp.construct_access_tile %to[%i_rep, %c0, %c0, %c0, %c0, %c0, %c0]
-        {access_tile_order = #ord0, access_tile_set = #dst0}
-        : memref<8x1x1x1x1x2x64xf16> -> !ktdp.access_tile<1x1x1x1x1x2x64xindex>
-    ktdp.store %val, %wt : tensor<1x1x1x1x1x2x64xf16>, <1x1x1x1x1x2x64xindex>
-  }
+  // No guard: a store through a distributed view is performed only by the
+  // holder of the view it lands in. A core that owns no slot addresses one
+  // another core holds, so its store does nothing and its load moves nothing.
+  %rt = ktdp.construct_access_tile %from[%c0, %c0, %c0, %c0, %c0, %c0, %c0]
+      {access_tile_order = #ord0, access_tile_set = #dst0}
+      : memref<1x1x1x1x1x2x64xf16> -> !ktdp.access_tile<1x1x1x1x1x2x64xindex>
+  %val = ktdp.load %rt : <1x1x1x1x1x2x64xindex> -> tensor<1x1x1x1x1x2x64xf16>
+  %wt = ktdp.construct_access_tile %to[%i_rep, %c0, %c0, %c0, %c0, %c0, %c0]
+      {access_tile_order = #ord0, access_tile_set = #dst0}
+      : memref<8x1x1x1x1x2x64xf16> -> !ktdp.access_tile<1x1x1x1x1x2x64xindex>
+  ktdp.store %val, %wt : tensor<1x1x1x1x1x2x64xf16>, <1x1x1x1x1x2x64xindex>
 
   return
 }

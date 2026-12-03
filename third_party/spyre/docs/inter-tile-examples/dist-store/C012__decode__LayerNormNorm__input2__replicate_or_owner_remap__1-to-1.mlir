@@ -15,6 +15,13 @@
 //     out% = 0
 //     replica = (tid // 1) % 32, at 1 per slot on dimension 0
 // Every core owns a slot. See README.md for the mapping and the provenance.
+//
+// LX start addresses are constants in ELEMENTS, from the record's
+// lxStartAddress_ (bytes) divided by the element size.
+// The record puts some core's destination over its own source, so the
+// destination side is moved above every source, keeping its own layout.
+// The highest region ends at byte 768: a device spec must give LX
+// `reserved = 768` (or more) so the scheduler allocates above it.
 
 #src0 = affine_set<(d0, d1, d2, d3) : (d0 >= 0, -d0 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 + 63 >= 0)>
 #dst0 = affine_set<(d0, d1, d2, d3) : (d0 - 1 >= 0, -d0 + 1 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 + 63 >= 0)>
@@ -50,15 +57,17 @@
 #dst30 = affine_set<(d0, d1, d2, d3) : (d0 - 31 >= 0, -d0 + 31 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 + 63 >= 0)>
 #ord0 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
 
-func.func @c012_decode_layernormnorm_input2(%src: index, %dst: index) {
+func.func @c012_decode_layernormnorm_input2() {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c32 = arith.constant 32 : index
+  %c256 = arith.constant 256 : index
+  %c320 = arith.constant 320 : index
   %tid = ktdp.get_compute_tile_id : index
 
   // The source distribution: one view per partition, differing ONLY in
   // coordinate_set and ct_id.
-  %s0 = ktdp.construct_memory_view %src, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %s0 = ktdp.construct_memory_view %c256, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #src0, memory_space = #ktdp.memory_space<ct_local, ct_id = 0>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 0>>
 
@@ -70,100 +79,100 @@ func.func @c012_decode_layernormnorm_input2(%src: index, %dst: index) {
   // view: the slots of one piece stack on dimension 0, so their coordinate
   // sets are disjoint and no coordinate has two writers. Coordinates are the
   // composed view's own, starting at 0.
-  %d0 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d0 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #src0, memory_space = #ktdp.memory_space<ct_local, ct_id = 0>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 0>>
-  %d1 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d1 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst0, memory_space = #ktdp.memory_space<ct_local, ct_id = 1>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 1>>
-  %d2 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d2 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst1, memory_space = #ktdp.memory_space<ct_local, ct_id = 2>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 2>>
-  %d3 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d3 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst2, memory_space = #ktdp.memory_space<ct_local, ct_id = 3>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 3>>
-  %d4 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d4 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst3, memory_space = #ktdp.memory_space<ct_local, ct_id = 4>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 4>>
-  %d5 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d5 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst4, memory_space = #ktdp.memory_space<ct_local, ct_id = 5>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 5>>
-  %d6 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d6 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst5, memory_space = #ktdp.memory_space<ct_local, ct_id = 6>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 6>>
-  %d7 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d7 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst6, memory_space = #ktdp.memory_space<ct_local, ct_id = 7>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 7>>
-  %d8 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d8 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst7, memory_space = #ktdp.memory_space<ct_local, ct_id = 8>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 8>>
-  %d9 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d9 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst8, memory_space = #ktdp.memory_space<ct_local, ct_id = 9>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 9>>
-  %d10 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d10 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst9, memory_space = #ktdp.memory_space<ct_local, ct_id = 10>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 10>>
-  %d11 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d11 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst10, memory_space = #ktdp.memory_space<ct_local, ct_id = 11>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 11>>
-  %d12 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d12 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst11, memory_space = #ktdp.memory_space<ct_local, ct_id = 12>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 12>>
-  %d13 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d13 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst12, memory_space = #ktdp.memory_space<ct_local, ct_id = 13>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 13>>
-  %d14 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d14 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst13, memory_space = #ktdp.memory_space<ct_local, ct_id = 14>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 14>>
-  %d15 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d15 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst14, memory_space = #ktdp.memory_space<ct_local, ct_id = 15>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 15>>
-  %d16 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d16 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst15, memory_space = #ktdp.memory_space<ct_local, ct_id = 16>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 16>>
-  %d17 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d17 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst16, memory_space = #ktdp.memory_space<ct_local, ct_id = 17>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 17>>
-  %d18 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d18 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst17, memory_space = #ktdp.memory_space<ct_local, ct_id = 18>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 18>>
-  %d19 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d19 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst18, memory_space = #ktdp.memory_space<ct_local, ct_id = 19>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 19>>
-  %d20 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d20 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst19, memory_space = #ktdp.memory_space<ct_local, ct_id = 20>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 20>>
-  %d21 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d21 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst20, memory_space = #ktdp.memory_space<ct_local, ct_id = 21>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 21>>
-  %d22 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d22 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst21, memory_space = #ktdp.memory_space<ct_local, ct_id = 22>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 22>>
-  %d23 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d23 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst22, memory_space = #ktdp.memory_space<ct_local, ct_id = 23>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 23>>
-  %d24 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d24 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst23, memory_space = #ktdp.memory_space<ct_local, ct_id = 24>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 24>>
-  %d25 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d25 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst24, memory_space = #ktdp.memory_space<ct_local, ct_id = 25>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 25>>
-  %d26 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d26 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst25, memory_space = #ktdp.memory_space<ct_local, ct_id = 26>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 26>>
-  %d27 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d27 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst26, memory_space = #ktdp.memory_space<ct_local, ct_id = 27>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 27>>
-  %d28 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d28 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst27, memory_space = #ktdp.memory_space<ct_local, ct_id = 28>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 28>>
-  %d29 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d29 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst28, memory_space = #ktdp.memory_space<ct_local, ct_id = 29>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 29>>
-  %d30 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d30 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst29, memory_space = #ktdp.memory_space<ct_local, ct_id = 30>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 30>>
-  %d31 = ktdp.construct_memory_view %dst, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
+  %d31 = ktdp.construct_memory_view %c320, sizes: [1, 1, 1, 64], strides: [64, 64, 64, 1]
       {coordinate_set = #dst30, memory_space = #ktdp.memory_space<ct_local, ct_id = 31>}
       : memref<1x1x1x64xf16, #ktdp.memory_space<ct_local, ct_id = 31>>
 
